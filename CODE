@@ -4941,7 +4941,7 @@ identidade()
 local CFG = {
 	dive = false, divePrecisao = 85, diveJanela = 0.55, diveSoQuandoPrecisa = true,
 	toque = false, toqueMargem = 1, spike = false, saque = false,
-	andar = false, mira = "Inteligente", marcador = true, antiAfk = true,
+	andar = false, andarZona = false, travarTeclas = true, espera = "Seguir a bola", mira = "Inteligente", marcador = true, antiAfk = true,
 	soPerfect = true, habilidade = false, trajetoria = false,
 }
 local EST = { dives = 0, toques = 0, ultimo = "-", tempoQueda = nil, toquesZona = nil, habilidades = 0 }
@@ -5040,6 +5040,75 @@ local function alvoMira(zonas, zona, hrp)
 	end)
 	return (CFG.mira == "Mais longe" and lista[#lista] or lista[1]).Position
 end
+-- JOGADA INTELIGENTE: simula a batida igual ao BallController:Hit
+-- (Ball.Inside + Ball.Hits[tipo] + Ball.Launch, que ja reflete na parede)
+-- em 24 direcoes e escolhe onde o defensor tem menos chance de chegar.
+-- Bola que tabela na parede ganha bonus (o adversario le a direcao errada).
+local VEL_DEFENSOR = 16   -- WalkSpeed padrao do Roblox; o adversario pode estar com boost
+local function simularBatida(state, tipo, dir, agora, zonas, char, head)
+	local bola = Ball.Contain(Ball.At(state, agora))
+	local q = 1
+	if tipo == "Spike" then
+		local t2, q2 = Ball.Resolve("Spike", head.Position, bola, Ball.Jump(char, char.HumanoidRootPart.Position),
+			state.Magnet == LocalPlayer)
+		tipo, q = t2, q2
+	end
+	local p, d = Ball.Inside(zonas, bola, dir)
+	local ok, s2 = pcall(Ball.Hits[tipo], state.Multipliers, p, d, agora, q, { Boost = 1 })
+	if not ok or type(s2) ~= "table" then return nil end
+	local parede = false
+	for _ = 1, 3 do
+		if not s2.Reflect then break end
+		local ok2, s3 = pcall(Ball.Bounce, s2)
+		if not ok2 then break end
+		s2, parede = s3, true
+	end
+	return Ball.At(s2, s2.EndTime), s2.EndTime - agora, parede
+end
+local function notaJogada(land, voo, parede, zonas, zona)
+	local z = Ball.ZoneAt(zonas, land)
+	if not z or z == zona or not z:GetAttribute("Occupied") then return nil end
+	local folga = 30
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local r = plr ~= LocalPlayer and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+		if r and Ball.ZoneAt({ z }, r.Position) then
+			local dist = ((r.Position - land) * Vector3.new(1, 0, 1)).Magnitude
+			-- segundos que sobram pro defensor depois de chegar (negativo = nao chega)
+			folga = math.min(folga, voo - (dist - Ball.Ranges.Bump) / VEL_DEFENSOR)
+		end
+	end
+	return -folga + (parede and 0.35 or 0)
+end
+EST.jogada = "-"
+local function direcaoJogada(tipo, state, zonas, zona, char, hrp, head)
+	if not head then return nil end
+	local agora = workspace:GetServerTimeNow()
+	local melhor, nota, info
+	for i = 0, 23 do
+		local a = i / 24 * math.pi * 2
+		local dir = Vector3.new(math.cos(a), 0, math.sin(a))
+		local land, voo, parede = simularBatida(state, tipo, dir, agora, zonas, char, head)
+		if land then
+			local n = notaJogada(land, voo, parede, zonas, zona)
+			if n and (not nota or n > nota) then melhor, nota, info = dir, n, parede and "parede" or "direta" end
+		end
+	end
+	if melhor then EST.jogada = string.format("%s (%.1f)", info, nota) end
+	return melhor
+end
+-- vira pro alvo: jogada inteligente se ligada, senao a mira escolhida
+local function mirarBatida(tipo, state, zonas, zona, char, hrp)
+	if CFG.espera == "Inteligente" or CFG.mira == "Jogada inteligente" then
+		local dir = direcaoJogada(tipo, state, zonas, zona, char, hrp, char:FindFirstChild("Head"))
+		if dir then hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + dir) return end
+	end
+	local alvo = alvoMira(zonas, zona, hrp)
+	if alvo then
+		local d = horizontal(alvo - hrp.Position)
+		if d then hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + d) end
+	end
+end
+
 local function virarPara(hrp, ponto)
 	if not ponto then return end
 	local d = horizontal(ponto - hrp.Position)
@@ -5235,6 +5304,73 @@ marca.CastShadow, marca.Material, marca.Transparency = false, Enum.Material.Neon
 marca.Size = Vector3.new(0.2, 4, 4)
 marca.Parent = workspace
 
+----------------------------------------------------------------- andar na zona
+-- ponto puxado pra dentro da zona (folga em studs da borda)
+local function dentroZona(zona, p, folga)
+	local l = zona.CFrame:PointToObjectSpace(p)
+	local hx, hz = math.max(zona.Size.X / 2 - folga, 0), math.max(zona.Size.Z / 2 - folga, 0)
+	return zona.CFrame:PointToWorldSpace(Vector3.new(math.clamp(l.X, -hx, hx), 0, math.clamp(l.Z, -hz, hz)))
+end
+-- onde esperar a bola quando ela nao vem: centro, frente (perto do meio
+-- da quadra) ou fundo (longe do meio)
+-- "Seguir a bola": fica embaixo da sombra da bola, puxado pra dentro da
+-- zona (4 studs da borda). Ela sempre volta de algum lado: voce ja esta
+-- perto em vez de correr do centro ate la e voltar.
+local function pontoEspera(zona, zonas, bolaAgora)
+	local c = zona.Position
+	if CFG.espera == "Seguir a bola" or CFG.espera == "Inteligente" then
+		local base = bolaAgora and c:Lerp(bolaAgora, CFG.espera == "Inteligente" and 0.4 or 0.6) or c
+		if CFG.espera == "Inteligente" then
+			-- vagueia: desvio aleatorio de ate ~6 studs que troca a cada 1.5-3.5s,
+			-- as vezes fica parado um tempinho. Parece gente, nao robo.
+			local v = EST.vagueio
+			if not v or os.clock() > v.ate then
+				local parado = math.random() < 0.3
+				local ang, raio = math.random() * math.pi * 2, parado and 0 or (2 + math.random() * 4)
+				v = { off = Vector3.new(math.cos(ang) * raio, 0, math.sin(ang) * raio),
+					ate = os.clock() + 1.5 + math.random() * 2 }
+				EST.vagueio = v
+			end
+			base = base + v.off
+		end
+		return dentroZona(zona, base, 4)
+	end
+	if CFG.espera == "Centro" then return c end
+	local meio, n = Vector3.new(), 0
+	for _, z in pairs(zonas) do meio = meio + z.Position n = n + 1 end
+	meio = meio / math.max(n, 1)
+	local d = horizontal(meio - c)
+	if not d then return c end
+	local passo = math.min(zona.Size.X, zona.Size.Z) * 0.25
+	return dentroZona(zona, c + d * (CFG.espera == "Frente" and passo or -passo), 3)
+end
+
+-- travar teclas: o ControlModule chama Humanoid:Move com o teclado todo
+-- frame e passa por cima do auto andar. Desliga ele so enquanto voce esta
+-- numa zona com auto andar ligado; solta sozinho fora disso.
+local controles, travado = nil, false
+task.spawn(function()
+	for _, f in ipairs({ setthreadidentity, set_thread_identity }) do
+		if type(f) == "function" and pcall(f, 2) then break end
+	end
+	pcall(function()
+		controles = require(LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("PlayerModule")):GetControls()
+	end)
+end)
+local function travar(on)
+	if on == travado or not controles then return end
+	travado = on
+	pcall(function() if on then controles:Disable() else controles:Enable() end end)
+end
+RunService.Heartbeat:Connect(function()
+	if not P.souAtual() then travar(false) return end
+	local char, hrp = meuPersonagem()
+	local zonas = zonasAtuais()
+	local zona = char and zonas and minhaZona(zonas, hrp)
+	travar(CFG.travarTeclas and (CFG.andar or CFG.andarZona) and zona ~= nil
+		and LocalPlayer:GetAttribute("InRound") ~= nil)
+end)
+
 ----------------------------------------------------------------- loop
 local ultimoPulo, ultimoSaque, andando = 0, 0, false
 RunService.Heartbeat:Connect(function()
@@ -5276,7 +5412,21 @@ RunService.Heartbeat:Connect(function()
 		return
 	end
 
+	-- bola presa no Magnet de outra pessoa (ou no Tornado): nao segue,
+	-- nao toca, nao dive. Fica parado ate soltar.
+	if (state.Magnet and state.Magnet ~= LocalPlayer) or state.Tornado then
+		if andando then hum:Move(Vector3.new(0, 0, 0)) andando = false end
+		local dono = typeof(state.Magnet) == "Instance" and state.Magnet.Name or "tornado"
+		EST.ultimo = "esperando (" .. dono .. " com a bola)"
+		return
+	end
+
 	if not bolaMinha(state, zonas, zona) then
+		if CFG.andarZona and zona and not BC._diving and hum.FloorMaterial ~= Enum.Material.Air then
+			local bolaAgora = (not state.Dead) and Ball.At(state, agora) or nil
+			local d = (pontoEspera(zona, zonas, bolaAgora) - hrp.Position) * Vector3.new(1, 0, 1)
+			if d.Magnitude > 3 then hum:Move(d.Unit) andando = true return end
+		end
 		if andando then hum:Move(Vector3.new(0, 0, 0)) andando = false end
 		return
 	end
@@ -5336,7 +5486,7 @@ RunService.Heartbeat:Connect(function()
 		local reach = Ball.Reach("Spike", hrp.Position, char)
 		local dy = bola.Y - head.Position.Y
 		if frac >= 0.81 and dy >= -0.3 and dy <= tetoPerfect and (reach - bola).Magnitude <= alcSpike then
-			virarPara(hrp, alvoMira(zonas, zona, hrp))
+			mirarBatida("Spike", state, zonas, zona, char, hrp)
 			BC:Swing()
 			EST.toques = EST.toques + 1
 			local q = 1 - math.clamp((dy - Ball.SpikeSweetSpot) / Ball.SpikeFalloff, 0, 1)
@@ -5349,7 +5499,7 @@ RunService.Heartbeat:Connect(function()
 		local folga = Ball.Ranges.Bump + Ball.Radius - CFG.toqueMargem
 		if (hrp.Position - bola).Magnitude <= folga and not BC:Busy()
 			and agora - BC._lastHit >= Ball.Cooldown("Bump") then
-			virarPara(hrp, alvoMira(zonas, zona, hrp))
+			mirarBatida("Bump", state, zonas, zona, char, hrp)
 			BC:Swing()
 			EST.toques = EST.toques + 1
 			EST.ultimo = "Bump"
@@ -5358,7 +5508,7 @@ RunService.Heartbeat:Connect(function()
 
 	-- andar ate onde a bola vai estar na altura do toque
 	-- (com spike ligado: altura da cabeca no topo do pulo)
-	if CFG.andar and not BC._diving and not noAr then
+	if (CFG.andar or CFG.andarZona) and not BC._diving and not noAr then
 		local alvo = pos
 		local alturaToque = hrp.Position.Y + 1
 		if CFG.spike and head and (tQueda - agora) > tTopo then
@@ -5368,6 +5518,7 @@ RunService.Heartbeat:Connect(function()
 			local p = Ball.At(state, t)
 			if p.Y <= alturaToque and Ball.VelocityAt(state, t).Y < 0 then alvo = p break end
 		end
+		if zona then alvo = dentroZona(zona, alvo, 1.5) end
 		local d = (alvo - hrp.Position) * Vector3.new(1, 0, 1)
 		if d.Magnitude > 2 then hum:Move(d.Unit) andando = true
 		elseif andando then hum:Move(Vector3.new(0, 0, 0)) andando = false end
@@ -5381,6 +5532,27 @@ RunService.Heartbeat:Connect(function()
 			falta = falta, agora = agora, vaiCortar = vaiCortar, vaiBump = vaiBump })
 		if not ok then EST.ultimo = "hab erro: " .. tostring(err):sub(1, 60) end
 	end
+
+	-- FAKE: parado esperando a bola, fica virado pro alvo obvio (o inimigo
+	-- mais perto). Na hora da batida o mirarBatida gira pro alvo real.
+	if CFG.espera == "Inteligente" and not andando and not noAr and not BC._diving then
+		local falta = tQueda - agora
+		if falta > 0.25 and falta < 2.5 then
+			local obvio, menor
+			for _, z in pairs(zonas) do
+				if z ~= zona and z:GetAttribute("Occupied") then
+					local d = (z.Position - hrp.Position).Magnitude
+					if not menor or d < menor then obvio, menor = z, d end
+				end
+			end
+			if obvio then
+				hum.AutoRotate = false
+				virarPara(hrp, obvio.Position)
+				EST.fakeAte = os.clock() + 0.3
+			end
+		end
+	end
+	if EST.fakeAte and os.clock() > EST.fakeAte then hum.AutoRotate = true EST.fakeAte = nil end
 
 	-- dive: so se a simulacao pega a bola (e, no modo "so quando precisa",
 	-- so se o toque normal nao alcanca e falta pouco pra cair)
@@ -5424,12 +5596,18 @@ local tSaque = s2:Toggle({ Name = "Auto saque", Default = false, Bell = false,
 	Callback = function(on) CFG.saque = on end })
 s2:Slider({ Name = "Folga do alcance", Min = 0, Max = 4, Default = CFG.toqueMargem, Decimals = 1, Suffix = " studs",
 	Callback = function(v) CFG.toqueMargem = v end })
-s2:Dropdown({ Name = "Mirar em", Items = { "Inteligente", "Mais perto", "Mais longe", "Aleatoria", "Nenhuma" }, Default = CFG.mira,
+s2:Dropdown({ Name = "Mirar em", Items = { "Jogada inteligente", "Inteligente", "Mais perto", "Mais longe", "Aleatoria", "Nenhuma" }, Default = CFG.mira,
 	Callback = function(v) CFG.mira = v end })
 
 local s3 = aba:Section("Movimento e visual", nil, 2)
 local tAndar = s3:Toggle({ Name = "Auto andar ate a bola", Default = false, Keybind = { Key = Enum.KeyCode.F6 },
 	Callback = function(on) CFG.andar = on end })
+s3:Toggle({ Name = "Auto andar na minha area", Default = false, Bell = false,
+	Callback = function(on) CFG.andarZona = on end })
+s3:Dropdown({ Name = "Esperar a bola no", Items = { "Inteligente", "Seguir a bola", "Centro", "Frente", "Fundo" }, Default = CFG.espera,
+	Callback = function(v) CFG.espera = v end })
+s3:Toggle({ Name = "Travar minhas teclas no auto", Default = CFG.travarTeclas, Bell = false,
+	Callback = function(on) CFG.travarTeclas = on end })
 local tHab = s3:Toggle({ Name = "Auto habilidade inteligente", Default = false, Keybind = { Key = Enum.KeyCode.F8 },
 	Callback = function(on) CFG.habilidade = on end })
 s3:Toggle({ Name = "Linha da trajetoria", Default = CFG.trajetoria, Bell = false,
@@ -5452,10 +5630,10 @@ task.spawn(function()
 		local char, hrp = meuPersonagem()
 		local zonas = zonasAtuais()
 		local z = char and zonas and minhaZona(zonas, hrp)
-		textos[st] = string.format("Round: %s  ·  zona: %s  ·  toques na zona: %s\nCai em: %s  ·  dives %d  ·  toques %d  ·  hab %d\nHabilidade: %s\nUltimo: %s",
+		textos[st] = string.format("Round: %s  ·  zona: %s  ·  toques na zona: %s\nCai em: %s  ·  dives %d  ·  toques %d  ·  hab %d\nHabilidade: %s  ·  jogada: %s\nUltimo: %s",
 			tostring(LocalPlayer:GetAttribute("InRound") or "lobby"), z and "sim" or "nao",
 			EST.toquesZona and (EST.toquesZona .. "/" .. Ball.GetMaxHits()) or "-",
-			EST.tempoQueda and string.format("%.2fs", EST.tempoQueda) or "-", EST.dives, EST.toques, EST.habilidades, EST.habInfo, EST.ultimo)
+			EST.tempoQueda and string.format("%.2fs", EST.tempoQueda) or "-", EST.dives, EST.toques, EST.habilidades, EST.habInfo, EST.jogada, EST.ultimo)
 		task.wait(0.2)
 	end
 end)
@@ -5937,7 +6115,7 @@ local st = s5:Status()
 local CFG_ARQ = "painel_0x5A46_volei.json"
 local NAO_SALVAR = { ["Auto girar"] = true, ["Auto roleta"] = true,
 	["Bounty: comprar tier (gasta moeda)"] = true, ["Salvar configs das abas"] = true }
-local ABAS = { MAIN = true, ["Spins Balls"] = true, Farm = true }
+local ABAS = { MAIN = true, ["Spins Balls"] = true, Farm = true, Mundos = true }
 local function elementos()
 	local out = {}
 	for _, t in ipairs(P.win.Tabs) do
@@ -6003,5 +6181,311 @@ task.spawn(function()
 		t = t + 1
 		task.wait(1)
 	end
+end)
+end)()
+
+
+--==================================================================
+--  ABA MUNDOS  ·  skybox colorido (so no seu cliente)
+--  O painel GERA as 6 faces do ceu (degrade topo -> horizonte -> chao,
+--  com estrelas) como PNG, grava com writefile e carrega com
+--  getcustomasset. Nenhum ID de textura. Testado: o Sky aceita.
+--  Ao ligar: o Sky do jogo e a Atmosphere (neblina que cobre o ceu)
+--  saem de cena; ao desligar voltam iguais.
+--==================================================================
+;(function()
+local P = ENV.Painel5A46
+local function identidade()
+	for _, f in ipairs({ setthreadidentity, set_thread_identity, syn and syn.set_thread_identity }) do
+		if type(f) == "function" and pcall(f, 8) then return end
+	end
+end
+if not (writefile and getcustomasset) then return end
+identidade()
+local aba = P.Tab("Mundos", "sparkle")
+do
+	local asset = P.Icons and P.Icons.asset and P.Icons.asset("sparkle")
+	if asset and aba.Icon and not aba.Icon:FindFirstChildOfClass("ImageLabel") then
+		for _, c in ipairs(aba.Icon:GetChildren()) do c:Destroy() end
+		local img = Instance.new("ImageLabel")
+		img.AnchorPoint, img.Position = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5)
+		img.Size, img.BackgroundTransparency = UDim2.fromOffset(16, 16), 1
+		img.Image, img.ScaleType, img.ImageColor3 = asset, Enum.ScaleType.Fit, P.Theme.SubText
+		img.Parent = aba.Icon
+		aba.PaintIcon = function(cor) P.tween(img, { ImageColor3 = cor }) end
+	end
+end
+
+local SkyGen = (function()
+-- gerador de skybox: PNG RGB sem compressao (zlib stored), 6 faces
+local SkyGen = {}
+local CRC
+local function crc32(s)
+	if not CRC then
+		CRC = {}
+		for i = 0, 255 do
+			local c = i
+			for _ = 1, 8 do
+				if c % 2 == 1 then c = bit32.bxor(0xEDB88320, bit32.rshift(c, 1)) else c = bit32.rshift(c, 1) end
+			end
+			CRC[i] = c
+		end
+	end
+	local c = 0xFFFFFFFF
+	for i = 1, #s do c = bit32.bxor(CRC[bit32.band(bit32.bxor(c, string.byte(s, i)), 255)], bit32.rshift(c, 8)) end
+	return bit32.bxor(c, 0xFFFFFFFF)
+end
+local function be32(n)
+	return string.char(bit32.band(bit32.rshift(n, 24), 255), bit32.band(bit32.rshift(n, 16), 255),
+		bit32.band(bit32.rshift(n, 8), 255), bit32.band(n, 255))
+end
+local function chunk(t, d) return be32(#d) .. t .. d .. be32(crc32(t .. d)) end
+local function png(w, h, linha)   -- linha(y) -> string RGB de w pixels
+	local rows = {}
+	for y = 0, h - 1 do rows[y + 1] = "\0" .. linha(y) end
+	local raw = table.concat(rows)
+	local a, b = 1, 0
+	for i = 1, #raw do a = (a + string.byte(raw, i)) % 65521 b = (b + a) % 65521 end
+	local z, i, n = { "\120\1" }, 1, #raw
+	while i <= n do
+		local tam = math.min(65535, n - i + 1)
+		z[#z + 1] = string.char((i + tam > n) and 1 or 0, tam % 256, math.floor(tam / 256),
+			(65535 - tam) % 256, math.floor((65535 - tam) / 256)) .. string.sub(raw, i, i + tam - 1)
+		i = i + tam
+	end
+	z[#z + 1] = be32(b * 65536 + a)
+	return "\137PNG\r\n\26\n" .. chunk("IHDR", be32(w) .. be32(h) .. "\8\2\0\0\0")
+		.. chunk("IDAT", table.concat(z)) .. chunk("IEND", "")
+end
+SkyGen.png = png
+
+local function px(c) return string.char(math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5)) end
+local function rnd(seed) local s = seed return function() s = (s * 1103515245 + 12345) % 2147483648 return s / 2147483648 end end
+
+-- topo/horizonte/chao; estrelas 0..1; N = lado da textura
+function SkyGen.faces(topo, horiz, chao, estrelas, N, seed)
+	N = N or 128
+	local function lado(r)
+		local linhas = {}
+		for y = 0, N - 1 do
+			local t = y / (N - 1)            -- 0 = topo da face, 1 = base
+			local c = (t < 0.5) and topo:Lerp(horiz, (t / 0.5) ^ 1.6) or horiz:Lerp(chao, ((t - 0.5) / 0.5) ^ 0.7)
+			local base = px(c)
+			local s = {}
+			for x = 1, N do
+				if t < 0.48 and r() < estrelas * 0.004 * (1 - t * 2) then s[x] = "\255\255\255" else s[x] = base end
+			end
+			linhas[y] = table.concat(s)
+		end
+		return png(N, N, function(y) return linhas[y] end)
+	end
+	local function cheia(c, comEstrela, r)
+		local base = px(c)
+		local linhas = {}
+		for y = 0, N - 1 do
+			local s = {}
+			for x = 1, N do s[x] = (comEstrela and r() < estrelas * 0.004) and "\255\255\255" or base end
+			linhas[y] = table.concat(s)
+		end
+		return png(N, N, function(y) return linhas[y] end)
+	end
+	local r = rnd(seed or 7)
+	return { Bk = lado(r), Ft = lado(r), Lf = lado(r), Rt = lado(r), Up = cheia(topo, true, r), Dn = cheia(chao, false, r) }
+end
+return SkyGen
+
+end)()
+
+local Lighting = game:GetService("Lighting")
+local C = Color3.fromRGB
+local PASTA = "painel_0x5A46_ceus"
+pcall(function() if makefolder and isfolder and not isfolder(PASTA) then makefolder(PASTA) end end)
+
+-- topo, horizonte, chao, estrelas (0 a 1)
+local MUNDOS = {
+	{ "Noite roxa",   C(40, 10, 90),   C(200, 90, 255), C(20, 5, 40),    1 },
+	{ "Por do sol",   C(60, 70, 160),  C(255, 140, 70), C(90, 40, 30),   0.1 },
+	{ "Neon rosa",    C(80, 0, 90),    C(255, 70, 190), C(30, 0, 40),    0.6 },
+	{ "Oceano",       C(10, 60, 160),  C(90, 220, 255), C(0, 40, 90),    0 },
+	{ "Floresta",     C(20, 90, 60),   C(150, 255, 160), C(10, 50, 20),  0 },
+	{ "Inferno",      C(60, 0, 0),     C(255, 90, 20),  C(30, 0, 0),     0.2 },
+	{ "Gelo",         C(120, 180, 255), C(235, 250, 255), C(150, 190, 220), 0 },
+	{ "Galaxia",      C(5, 0, 25),     C(70, 30, 160),  C(0, 0, 10),     1 },
+	{ "Dourado",      C(120, 70, 20),  C(255, 220, 120), C(60, 35, 10),  0 },
+	{ "Matrix",       C(0, 20, 5),     C(40, 255, 90),  C(0, 10, 0),     0.8 },
+	{ "Algodao doce", C(150, 200, 255), C(255, 180, 230), C(200, 160, 255), 0 },
+	{ "Meia-noite",   C(0, 0, 0),      C(20, 30, 70),   C(0, 0, 0),      1 },
+	{ "Arco-iris (anima)", "arco" },
+	{ "Aurora (anima)", "aurora" },
+	{ "Personalizado", "custom" },
+}
+local NOMES = {}
+for i, m in ipairs(MUNDOS) do NOMES[i] = m[1] end
+local function mundo(nome) for _, m in ipairs(MUNDOS) do if m[1] == nome then return m end end end
+
+local CFG = {
+	on = false, nome = "Noite roxa", sol = false, tirarNeblina = true, velAnima = 0.6,
+	topo = C(40, 10, 90), horiz = C(200, 90, 255), chao = C(20, 5, 40), estrelas = 0.5,
+}
+
+----------------------------------------------------------------- texturas
+local cache = {}
+local function hex(c) return string.format("%02x%02x%02x", math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5)) end
+-- devolve { Bk = asset, ... } (gera e grava so na primeira vez)
+local function texturas(topo, horiz, chao, estrelas)
+	local id = hex(topo) .. hex(horiz) .. hex(chao) .. string.format("%02d", math.floor(estrelas * 10 + 0.5))
+	if cache[id] then return cache[id] end
+	local out = {}
+	local faltam = false
+	for _, k in ipairs({ "Bk", "Ft", "Lf", "Rt", "Up", "Dn" }) do
+		if not (isfile and isfile(PASTA .. "/" .. id .. "_" .. k .. ".png")) then faltam = true end
+	end
+	local faces = faltam and SkyGen.faces(topo, horiz, chao, estrelas, 128, 7)
+	for _, k in ipairs({ "Bk", "Ft", "Lf", "Rt", "Up", "Dn" }) do
+		local arq = PASTA .. "/" .. id .. "_" .. k .. ".png"
+		if faces then writefile(arq, faces[k]) end
+		out[k] = getcustomasset(arq)
+	end
+	cache[id] = out
+	return out
+end
+
+----------------------------------------------------------------- ceu
+local nossoSky, guardado = nil, nil
+local function limparTeste()
+	local t = ENV.__ceuTeste
+	local s = Lighting:FindFirstChild("Ceu_0x5A46_teste")
+	if s then s:Destroy() end
+	if t then
+		if t.old then pcall(function() t.old.Parent = Lighting end) end
+		if t.atm then pcall(function() t.atm.Parent = t.atmP or Lighting end) end
+		ENV.__ceuTeste = nil
+	end
+end
+limparTeste()
+local function esconderOriginais()
+	if not guardado then guardado = { skies = {}, atms = {} } end
+	for _, o in ipairs(Lighting:GetChildren()) do
+		if o:IsA("Sky") and o ~= nossoSky then
+			table.insert(guardado.skies, o) o.Parent = nil
+		elseif o:IsA("Atmosphere") and CFG.tirarNeblina then
+			table.insert(guardado.atms, o) o.Parent = nil
+		end
+	end
+	if not CFG.tirarNeblina then
+		for _, a in ipairs(guardado.atms) do a.Parent = Lighting end
+		guardado.atms = {}
+	end
+end
+local function restaurar()
+	if nossoSky then nossoSky:Destroy() nossoSky = nil end
+	if guardado then
+		for _, s in ipairs(guardado.skies) do pcall(function() s.Parent = Lighting end) end
+		for _, a in ipairs(guardado.atms) do pcall(function() a.Parent = Lighting end) end
+		guardado = nil
+	end
+end
+local function pintarCeu(t)
+	if not nossoSky or not nossoSky.Parent then
+		nossoSky = Instance.new("Sky")
+		nossoSky.Name = "Ceu_0x5A46"
+		nossoSky.Parent = Lighting
+	end
+	esconderOriginais()
+	for k, v in pairs(t) do nossoSky["Skybox" .. k] = v end
+	nossoSky.CelestialBodiesShown = CFG.sol
+	nossoSky.StarCount = 0
+end
+
+-- quadros dos animados: gerados uma vez, depois so troca
+local ANIMA = {
+	arco = function(i, n)
+		local h = (i - 1) / n
+		return Color3.fromHSV(h, 0.85, 0.45), Color3.fromHSV((h + 0.12) % 1, 0.7, 1), Color3.fromHSV(h, 0.9, 0.2), 0.2
+	end,
+	aurora = function(i, n)
+		local cores = { C(60, 255, 160), C(120, 80, 255), C(40, 180, 255), C(255, 90, 220) }
+		local x = (i - 1) / n * #cores
+		local a, b = cores[math.floor(x) + 1], cores[(math.floor(x) + 1) % #cores + 1]
+		local c = a:Lerp(b, x - math.floor(x))
+		return C(0, 5, 20), c, C(0, 0, 8), 1
+	end,
+}
+local quadros = {}
+local function quadrosDe(tipo)
+	if quadros[tipo] then return quadros[tipo] end
+	local n, lista = 12, {}
+	for i = 1, n do lista[i] = texturas(ANIMA[tipo](i, n)) task.wait() end
+	quadros[tipo] = lista
+	return lista
+end
+
+local aplicado = nil
+local function aplicarAgora()
+	if not CFG.on then return end
+	local m = mundo(CFG.nome)
+	if not m then return end
+	if m[2] == "custom" then
+		pintarCeu(texturas(CFG.topo, CFG.horiz, CFG.chao, CFG.estrelas))
+	elseif type(m[2]) == "string" then
+		local q = quadrosDe(m[2])
+		pintarCeu(q[1])
+	else
+		pintarCeu(texturas(m[2], m[3], m[4], m[5]))
+	end
+	aplicado = CFG.nome
+end
+
+----------------------------------------------------------------- UI
+local s1 = aba:Section("Ceu", "troca so o ceu, so pra voce", 1)
+s1:Toggle({ Name = "Ativar ceu", Default = false, Keybind = { Key = Enum.KeyCode.F9 },
+	Callback = function(on)
+		CFG.on = on
+		if on then pcall(aplicarAgora) else restaurar() end
+	end })
+s1:Dropdown({ Name = "Ceu", Items = NOMES, Default = CFG.nome,
+	Callback = function(v) CFG.nome = v pcall(aplicarAgora) end })
+s1:Toggle({ Name = "Mostrar sol e lua", Default = CFG.sol, Bell = false,
+	Callback = function(on) CFG.sol = on if nossoSky then nossoSky.CelestialBodiesShown = on end end })
+s1:Toggle({ Name = "Tirar a neblina do jogo", Default = CFG.tirarNeblina, Bell = false,
+	Callback = function(on) CFG.tirarNeblina = on if CFG.on then pcall(esconderOriginais) end end })
+s1:Slider({ Name = "Velocidade dos animados", Min = 0.1, Max = 3, Default = CFG.velAnima, Decimals = 1, Suffix = "s",
+	Callback = function(v) CFG.velAnima = v end })
+s1:Button({ Name = "Voltar ao ceu do jogo", Callback = function() CFG.on = false restaurar() end })
+
+local s2 = aba:Section("Personalizado", "escolha \"Personalizado\" em Ceu", 2)
+s2:ColorPicker({ Name = "Cor de cima", Default = CFG.topo, Callback = function(c) CFG.topo = c end })
+s2:ColorPicker({ Name = "Cor do horizonte", Default = CFG.horiz, Callback = function(c) CFG.horiz = c end })
+s2:ColorPicker({ Name = "Cor de baixo", Default = CFG.chao, Callback = function(c) CFG.chao = c end })
+s2:Slider({ Name = "Estrelas", Min = 0, Max = 1, Default = CFG.estrelas, Decimals = 1,
+	Callback = function(v) CFG.estrelas = v end })
+s2:Button({ Name = "Aplicar personalizado", Callback = function()
+	CFG.nome = "Personalizado"
+	pcall(aplicarAgora)
+end })
+
+aba:Section("Dica", nil, 2):Info("O painel desenha o ceu e guarda as imagens na pasta " ..
+	"<b>painel_0x5A46_ceus</b> (na segunda vez abre na hora). So voce ve. " ..
+	"<b>Voltar ao ceu do jogo</b> devolve o ceu e a neblina originais.", 70)
+
+----------------------------------------------------------------- loop
+-- animados trocam de quadro; e se o jogo recolocar o Sky dele, some de novo
+local quadroI, ultimoQuadro = 1, 0
+task.spawn(function()
+	while P.souAtual() do
+		if CFG.on then
+			local m = mundo(CFG.nome)
+			if m and type(m[2]) == "string" and ANIMA[m[2]] and quadros[m[2]] and os.clock() - ultimoQuadro >= CFG.velAnima then
+				ultimoQuadro = os.clock()
+				local q = quadros[m[2]]
+				quadroI = quadroI % #q + 1
+				pcall(pintarCeu, q[quadroI])
+			elseif not nossoSky or not nossoSky.Parent or Lighting:FindFirstChildOfClass("Sky") ~= nossoSky then
+				pcall(aplicarAgora)
+			end
+		end
+		task.wait(0.1)
+	end
+	pcall(restaurar)
 end)
 end)()
